@@ -25,6 +25,21 @@ The S3 must be flashed with that address (`CONFIG_CSI_UPLOAD_HOST`). If the addr
 
 To undo it all: `python3 csi_receiver.py network-undo`.
 
+## Recording hours
+
+It saves data **only from 00:00 to 08:00 every night**. During the day the S3 keeps sending its blocks, and the receiver answers them so the S3 doesn't retry, but nothing is saved.
+- A block that crosses 00:00 or 08:00 is cut at that time.
+- Each night goes into the folder of its date, e.g. the night of 24→25 December into `csi/2026-12/2026-12-25/`.
+
+To change the hours, either:
+- edit `RECORD_HOURS` at the top of `csi_receiver.py`, then `stop` and `start`;
+- or set them per start:
+  ```bash
+  python3 csi_receiver.py --hours 22:00-06:00 start     # nights from 22:00
+  python3 csi_receiver.py --hours always start          # all day
+  ```
+`status` shows the schedule, whether it's saving right now, and when the S3 was last heard. During the day it is normal that no new blocks are saved.
+
 ## Use
 
 ```bash
@@ -104,6 +119,7 @@ At the top of `csi_receiver.py`:
 | `WIFI_SSID` | `NU_Devices` | the S3's Wi-Fi network |
 | `EXPECT_LINKS` | `12` | links expected from 4 boards |
 | `SINK_MAC` | `1a:00:00:00:00:07` | the only device let in over the Wi-Fi |
+| `RECORD_HOURS` | `00:00-08:00` | daily saving window (`""` = all day) |
 
 To change them for one run only, use `--room` or `--port`, e.g. `python3 csi_receiver.py --room room_316 start`.
 

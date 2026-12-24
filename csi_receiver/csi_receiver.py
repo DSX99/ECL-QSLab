@@ -2,6 +2,8 @@
 CSI receiver for the lab PC: saves the CSI blocks that the ESP32-S3 mesh sink uploads over Wi-Fi.
 Every ~75 s the sink pauses the measurement, sends one ~60 s block here (TCP port 5005) and goes
 on measuring. Each block is on disk as soon as it arrives. One file, needs only Python 3 + numpy.
+Recording hours: RECORD_HOURS below (default 00:00-08:00 every night, --hours to change, "always" =
+all day). Outside them the blocks are answered at once (the sink goes on measuring) but not saved.
 
 Commands (python3 csi_receiver.py <command>):
     network-setup     once: join the sink's Wi-Fi (NU_Devices) with this PC's Wi-Fi adapter. Firewall
@@ -59,6 +61,8 @@ PORT = 5005                 # TCP port the sink uploads to (CONFIG_CSI_UPLOAD_PO
 WIFI_SSID = "NU_Devices"    # the sink's Wi-Fi; network-setup joins it (asks for the password)
 EXPECT_LINKS = 12           # 4 boards: every board receives from the 3 others
 SINK_MAC = "1a:00:00:00:00:07"  # the S3 (fixed in its firmware): the only device let in over the Wi-Fi
+RECORD_HOURS = "00:00-08:00"    # save only between these times every day ("" = always). Outside them the
+                                # sink's blocks are answered (so it goes on at once) but not saved.
 # ----------------------------------------------------------------------------------------------
 N_SC = 52
 # a record as the sink sends it (blk_rec_t in firmware/csi_node/main/main.c), little endian
@@ -90,6 +94,36 @@ def load_room(name):
             except ValueError:
                 return None
     return None
+
+
+def parse_hours(spec):
+    """"00:00-08:00" -> (0, 480) minutes after midnight; "" / "always" -> None."""
+    if not spec or spec.strip().lower() in ("always", "-", "none"):
+        return None
+    a, b = (x.strip() for x in spec.split("-"))
+    m = [int(x.split(":")[0]) * 60 + int((x.split(":") + ["0"])[1]) for x in (a, b)]
+    return None if m[0] == m[1] else (m[0], m[1])
+
+
+def in_hours(t, hours) -> np.ndarray:
+    """True where the Unix times t are inside the daily window (local time; may pass midnight)."""
+    t = np.atleast_1d(np.asarray(t, float))
+    if hours is None:
+        return np.ones(len(t), bool)
+    off = time.localtime(float(t[0]) if len(t) else time.time()).tm_gmtoff
+    m = ((t + off) % 86400) / 60
+    s, e = hours
+    return (m >= s) & (m < e) if s < e else (m >= s) | (m < e)
+
+
+def next_change(hours, now=None):
+    """(recording now?, Unix time of the next start or stop)."""
+    now = time.time() if now is None else now
+    inside = bool(in_hours([now], hours)[0])
+    t = (now // 60 + 1) * 60
+    while bool(in_hours([t], hours)[0]) == inside:
+        t += 60
+    return inside, t
 
 
 def amplitudes(rec) -> np.ndarray:
@@ -302,6 +336,8 @@ class Receiver:
         self.blocks = 0
         self.last_block_wall = time.time()
         self.stop = False
+        self.hours = parse_hours(getattr(a, "hours", ""))
+        self.skipping = None                 # outside the recording hours (None: not known yet)
 
     def log(self, msg):
         line = f"{datetime.now():%Y-%m-%d %H:%M:%S}  {msg}"
@@ -353,6 +389,26 @@ class Receiver:
         elif self.last:
             self.log(f"sink restarted (boot id {self.last[0]} -> {boot})")
 
+        (self.base / "logs" / "last_contact.txt").write_text(f"{t_recv:.0f} block {block} from the sink\n")
+        if self.hours:
+            keep = in_hours(rec["t"], self.hours) if len(rec) else in_hours([t0], self.hours)
+            if not keep.any():                                 # daytime: answered, not saved
+                self.last = (boot, block, t1)
+                self.blocks += 1
+                self.last_block_wall = time.time()
+                if self.skipping is not True:
+                    self.log(f"outside the recording hours ({self.a.hours}): blocks are not saved until "
+                             f"{datetime.fromtimestamp(next_change(self.hours, t1)[1]):%Y-%m-%d %H:%M}")
+                    self.skipping = True
+                return "outside hours"
+            if len(rec) and not keep.all():                    # a block across the start or the stop
+                rec = rec[keep]
+                t0, t1 = max(t0, float(rec["t"].min())), min(t1, float(rec["t"].max()))
+            if self.skipping is not False:
+                self.log(f"recording hours ({self.a.hours}): saving until "
+                         f"{datetime.fromtimestamp(next_change(self.hours, t1)[1]):%Y-%m-%d %H:%M}")
+                self.skipping = False
+
         if not len(rec):                                       # nothing measured (nodes off): health row only
             self._health(t_recv, block, boot, missing, rec, t0, t1, stats_lines, "-")
             self.last = (boot, block, t1)
@@ -401,6 +457,8 @@ class Receiver:
             raise ValueError(f"block {head.get('block')}: {len(data)} of {n} bytes")
         result = self.store(head, stats, data, t_recv)
         conn.sendall(f"OK {head['block']}\n".encode())          # only after it is on the card
+        if result == "outside hours":
+            return
         print(f"{datetime.now():%H:%M:%S}  block {head['block']} from {addr[0]}: {head['count']} records "
               f"({n / 1e6:.1f} MB) {result}", flush=True)
 
@@ -437,7 +495,7 @@ class Receiver:
             except Exception as e:  # noqa: BLE001 - a broken upload: the sink retries
                 self.log(f"upload from {addr[0]} failed: {type(e).__name__}: {e}")
         srv.close()
-        self.log(f"stop: {self.blocks} blocks stored")
+        self.log(f"stop: {self.blocks} blocks received")
         return self.base
 
 
@@ -530,7 +588,8 @@ def service_active() -> bool:
 
 
 def run_args(a) -> list:
-    return ["--room", a.room, "--out", str(Path(a.out).resolve()), "--port", str(a.port), "run", "--forever"]
+    return ["--room", a.room, "--out", str(Path(a.out).resolve()), "--port", str(a.port), "--hours", a.hours,
+            "run", "--forever"]
 
 
 def cmd_run(a):
@@ -544,6 +603,7 @@ def cmd_run(a):
     signal.signal(signal.SIGINT, _stop)
     signal.signal(signal.SIGTERM, _stop)
     print(f"CSI receiver: room {a.room}, port {a.port}, saving to {room_dir(a)}")
+    print(f"recording hours: {schedule_text(a)}")
     print(f"this computer: {', '.join(local_ips()) or '?'}  (the sink must be flashed with the one on its Wi-Fi)")
     while not state["stop"]:
         try:
@@ -609,6 +669,15 @@ def cmd_stop(a):
     return 0
 
 
+def schedule_text(a) -> str:
+    hours = parse_hours(a.hours)
+    if hours is None:
+        return "all day"
+    inside, t = next_change(hours)
+    return (f"{a.hours} daily - now RECORDING, until {datetime.fromtimestamp(t):%H:%M}" if inside else
+            f"{a.hours} daily - now NOT saving (daytime), next start {datetime.fromtimestamp(t):%a %H:%M}")
+
+
 def cmd_status(a):
     base = room_dir(a)
     if LINUX:
@@ -617,13 +686,19 @@ def cmd_status(a):
               f"running in the background (pid {pid})" if pid else "NOT running"
         print(f"receiver:   {how}")
     print(f"this PC:    {', '.join(local_ips()) or '?'}")
+    print(f"schedule:   {schedule_text(a)}")
     print(f"data:       {base}")
+    lc = base / "logs" / "last_contact.txt"
+    if lc.exists():
+        seen = time.time() - float(lc.read_text().split()[0])
+        print(f"sink:       last heard {seen / 60:.0f} min ago" + ("  <- WARNING: the S3 is not reaching this PC"
+                                                                 if seen > 300 else ""))
     if base.exists():
         print(f"free disk:  {free_gb(base):.1f} GB")
     h = base / "logs" / "health.csv"
     rows = [r.split(",") for r in h.read_text().splitlines()[1:]] if h.exists() else []
     if not rows:
-        print("blocks:     none received yet")
+        print("blocks:     none saved yet")
         return 0
     last = rows[-1]
     ago = time.time() - float(last[0])
@@ -637,7 +712,8 @@ def cmd_status(a):
     if folders:
         size = sum(f.stat().st_size for f in folders[-1].iterdir()) / 1e6
         print(f"newest day: {folders[-1].relative_to(base)} ({size:.0f} MB); {len(folders)} day folders in all")
-    if ago > 300:
+    hours = parse_hours(a.hours)
+    if ago > 300 and (hours is None or next_change(hours)[0]):
         print("WARNING: no block for more than 5 min: is the sink powered and on its Wi-Fi? "
               "Has this PC's IP changed?")
     elif int(last[9]) < a.expect_links:
@@ -824,6 +900,9 @@ def main(argv=None):
     ap.add_argument("--room", default=ROOM, help=f"room name, the data folder's name (default {ROOM})")
     ap.add_argument("--out", default=str(ROOT / "data"), help="where to save (default: data/ next to this script)")
     ap.add_argument("--port", type=int, default=PORT, help=f"TCP port the sink uploads to (default {PORT})")
+    ap.add_argument("--hours", default=RECORD_HOURS,
+                    help=f'save only in this daily window, e.g. "00:00-08:00" or "22:00-06:00"; '
+                         f'"always" = all day (default "{RECORD_HOURS or "always"}")')
     sub = ap.add_subparsers(dest="cmd", metavar="command")
     r = sub.add_parser("run", help="receive in this terminal (Ctrl+C stops)")
     r.add_argument("--forever", action="store_true", help="start again after an error")
@@ -853,7 +932,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     a.expect_links = EXPECT_LINKS
     if a.cmd is None:                                         # no command = run here
-        a = ap.parse_args(["--room", a.room, "--out", a.out, "--port", str(a.port), "run"] + [])
+        a = ap.parse_args(["--room", a.room, "--out", a.out, "--port", str(a.port), "--hours", a.hours, "run"])
         a.expect_links = EXPECT_LINKS
     return {"run": cmd_run, "start": cmd_start, "stop": cmd_stop, "status": cmd_status, "log": cmd_log,
             "network-setup": cmd_network_setup, "network-undo": cmd_network_undo, "autostart": cmd_autostart,
